@@ -1,0 +1,50 @@
+name: Planner site and Hijri announcements
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: "10,40 14-19 * * *"   # 18:10 - 23:40 Muscat time
+    - cron: "15 3 * * *"          # 07:15 Muscat time, reports a problem by email
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+concurrency:
+  group: planner
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Read announcements
+        id: read
+        continue-on-error: true
+        run: |
+          python3 tools/update_hijri.py ${{ github.event.schedule == '15 3 * * *' && '--strict' || '' }} ${{ github.event_name == 'workflow_dispatch' && '--force' || '' }}
+      - name: Save new date
+        id: save
+        run: |
+          if git diff --quiet -- site/hijri.txt; then echo "changed=no" >> "$GITHUB_OUTPUT"; else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -m "Update Hijri month from official announcement" -- site/hijri.txt
+            git push
+            echo "changed=yes" >> "$GITHUB_OUTPUT"
+          fi
+      - if: github.event_name != 'schedule' || steps.save.outputs.changed == 'yes'
+        uses: actions/configure-pages@v6
+      - if: github.event_name != 'schedule' || steps.save.outputs.changed == 'yes'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+      - if: github.event_name != 'schedule' || steps.save.outputs.changed == 'yes'
+        id: deploy
+        uses: actions/deploy-pages@v5
+      - name: Report a problem
+        if: steps.read.outcome == 'failure'
+        run: echo "The announcement needs a manual check. See the step above." && exit 1
