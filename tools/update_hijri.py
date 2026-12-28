@@ -4,8 +4,9 @@
 لا يكتب تاريخًا إلا إذا كان مذكورًا في خبر منسوب لوزارة الأوقاف والشؤون الدينية أو اللجنة الرئيسة،
 وكان ضمن يومين من التاريخ المتوقع لعُمان. وإذا اختلفت الأخبار أو خالفت ما سبق تسجيله، يتوقف وينبه ولا يغيّر شيئًا.
 """
-import datetime as dt, html, os, re, sys, urllib.request
+import datetime as dt, html, re, ssl, subprocess, sys, urllib.error, urllib.request
 from pathlib import Path
+from urllib.parse import urlsplit
 
 FILE = Path(__file__).resolve().parent.parent / "site" / "hijri.txt"
 SOURCES = ["https://www.omannews.gov.om/rss.ona", "https://www.omannews.gov.om/topics/ar/3"]
@@ -80,9 +81,44 @@ def items(page):
     return found or re.findall(r"<article\b.*?</article>", page, re.S | re.I)
 
 
-def fetch(url):
+def openssl(*args, data):
+    return subprocess.run(["openssl", *args], input=data, capture_output=True, check=True).stdout
+
+
+def full_context(host, port=443, cafile=None):
+    """خادم الوكالة لا يرسل الشهادة الوسيطة، فنجلبها من العنوان المذكور في شهادته.
+
+    التحقق يبقى كاملًا: الوسيطة تكمل السلسلة فقط، ولا بد أن تنتهي السلسلة بجهة موثوقة في النظام.
+    لذلك تُرفض أي شهادة موقعة ذاتيًا، ويُلغى قبول السلسلة الجزئية.
+    """
+    ctx = ssl.create_default_context(cafile=cafile)
+    ctx.verify_flags &= ~ssl.VERIFY_X509_PARTIAL_CHAIN
+    pem = ssl.get_server_certificate((host, port), timeout=40).encode()
+    for _ in range(3):
+        link = re.search(r"CA Issuers - URI:(http://\S+)", openssl("x509", "-noout", "-text", data=pem).decode("utf-8", "replace"))
+        if not link:
+            break
+        with urllib.request.urlopen(link[1], timeout=40) as r:
+            raw = r.read(100_000)
+        pem = raw if b"BEGIN CERTIFICATE" in raw else openssl("x509", "-inform", "DER", data=raw)
+        pem = openssl("x509", data=pem)
+        names = openssl("x509", "-noout", "-subject_hash", "-issuer_hash", data=pem).split()
+        if names[0] == names[1]:
+            break
+        ctx.load_verify_locations(cadata=pem.decode())
+    return ctx
+
+
+def fetch(url, cafile=None):
     q = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; EA-Planner-Hijri/1.0)"})
-    with urllib.request.urlopen(q, timeout=40) as r:
+    try:
+        r = urllib.request.urlopen(q, timeout=40, context=ssl.create_default_context(cafile=cafile))
+    except urllib.error.URLError as e:
+        if not isinstance(e.reason, ssl.SSLCertVerificationError) or e.reason.verify_code not in (20, 21):
+            raise
+        u = urlsplit(url)
+        r = urllib.request.urlopen(q, timeout=40, context=full_context(u.hostname, u.port or 443, cafile))
+    with r:
         return r.read().decode("utf-8", "replace")
 
 
@@ -132,6 +168,8 @@ def main():
         return 0
     late = [k for k in wait if (now - dt.date.fromisoformat(EXPECTED[k])).days >= 1]
     print("لا يوجد إعلان جديد.")
+    if "--force" in sys.argv and not pages:
+        return 1
     return 1 if strict and (late or not pages) else 0
 
 
